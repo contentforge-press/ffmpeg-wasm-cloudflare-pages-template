@@ -77,7 +77,7 @@ cd example && python3 -m http.server 8080
 ```
 
 **Gotcha worth knowing:** the UMD runtime spawns a Worker from a script URL resolved relative to
-`ffmpeg.js`. Browsers refuse cross-origin workers, so `ffmpeg.js`, `814.ffmpeg.js` and `util.js` must
+`ffmpeg.js`. Browsers refuse cross-origin workers, so `ffmpeg.js` and `814.ffmpeg.js` must
 be same-origin with the page. Loading the runtime straight from unpkg *looks* fine and then fails with
 `Failed to construct 'Worker': ... cannot be accessed from origin`. That is why `fetch-libs.sh` copies
 them locally instead of using a `<script src="https://unpkg.com/...">` tag.
