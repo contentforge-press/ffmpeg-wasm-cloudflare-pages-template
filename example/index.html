@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>ffmpeg.wasm from your own origin (gzip core)</title>
+<style>
+  body { font: 15px/1.6 ui-sans-serif, system-ui, sans-serif; max-width: 44rem; margin: 3rem auto; padding: 0 1rem; }
+  pre { background: #111; color: #ddd; padding: 1rem; border-radius: .5rem; overflow: auto; }
+  .bad { color: #b91c1c } .good { color: #15803d }
+</style>
+<h1>gzip core, loaded from this origin</h1>
+<p>This page fetches <code>./ffmpeg/ffmpeg-core.wasm.gz</code>, inflates it with
+<code>DecompressionStream</code>, and runs ffmpeg.wasm — the same path a Cloudflare Pages
+deployment uses when the raw 30.64 MB wasm exceeds the 25 MiB per-file limit.</p>
+<p id="status">working…</p>
+<pre id="log"></pre>
+
+<script src="./vendor/util.js"></script>
+<script src="./vendor/ffmpeg.js"></script>
+<script>
+const log = (s) => { document.getElementById("log").textContent += s + "\n"; };
+const setStatus = (s, cls) => {
+  const el = document.getElementById("status");
+  el.textContent = s;
+  el.className = cls || "";
+};
+
+(async () => {
+  const t0 = performance.now();
+  try {
+    const { FFmpeg } = self.FFmpegWASM;
+    const ff = new FFmpeg();
+    ff.on("log", ({ message }) => { if (/ffmpeg version/i.test(message)) log(message.trim()); });
+
+    setStatus("fetching gz core…");
+    const res = await fetch("./ffmpeg/ffmpeg-core.wasm.gz", { cache: "force-cache" });
+    if (!res.ok) throw new Error("gz " + res.status + " — run scripts/fetch-core.sh example/ffmpeg first");
+    const transferred = Number(res.headers.get("content-length")) || 0;
+
+    const d0 = performance.now();
+    const buf = await new Response(res.body.pipeThrough(new DecompressionStream("gzip"))).arrayBuffer();
+    const gunzipMs = Math.round(performance.now() - d0);
+
+    const head = new Uint8Array(buf.slice(0, 4));
+    if (!(head[0] === 0 && head[1] === 0x61 && head[2] === 0x73 && head[3] === 0x6d)) {
+      throw new Error("decompressed bytes are not a wasm module");
+    }
+    log(`transferred ${(transferred / 1048576).toFixed(2)} MB, inflated to ${(buf.byteLength / 1048576).toFixed(2)} MB in ${gunzipMs} ms`);
+
+    setStatus("booting ffmpeg…");
+    const coreText = await (await fetch("./ffmpeg/ffmpeg-core.js")).text();
+    const coreURL = URL.createObjectURL(new Blob([coreText], { type: "text/javascript" }));
+    const wasmURL = URL.createObjectURL(new Blob([buf], { type: "application/wasm" }));
+    const l0 = performance.now();
+    await ff.load({ coreURL, wasmURL });
+    log(`ffmpeg.load() ${Math.round(performance.now() - l0)} ms`);
+
+    setStatus("encoding a 1s test clip…");
+    await ff.exec(["-f","lavfi","-i","testsrc=duration=1:size=320x240:rate=10",
+                   "-c:v","libx264","-pix_fmt","yuv420p","/out.mp4"]);
+    const out = await ff.readFile("/out.mp4");
+    log(`encoded ${out.length} bytes in ${Math.round((performance.now() - t0) / 1000)} s total`);
+    setStatus("✓ works — core came from this origin, no CDN", "good");
+  } catch (e) {
+    log(String(e && (e.message || e)));
+    setStatus("✗ " + (e && (e.message || e)), "bad");
+  }
+})();
+</script>
+</html>
