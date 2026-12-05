@@ -14,7 +14,6 @@ deployment uses when the raw 30.64 MB wasm exceeds the 25 MiB per-file limit.</p
 <p id="status">working…</p>
 <pre id="log"></pre>
 
-<script src="./vendor/util.js"></script>
 <script src="./vendor/ffmpeg.js"></script>
 <script>
 const log = (s) => { document.getElementById("log").textContent += s + "\n"; };
@@ -23,68 +22,76 @@ const setStatus = (s, cls) => {
   el.textContent = s;
   el.className = cls || "";
 };
+const BUDGET_MS = 12000;
+// @ffmpeg/util's UMD build assumes CommonJS (`exports`), so do this by hand.
+const toBlobURL = async (url, mime) => {
+  const buf = await (await fetch(url)).arrayBuffer();
+  return URL.createObjectURL(new Blob([buf], { type: mime }));
+};
+const CDN = "https://unpkg.com/@ffmpeg/core@0.12.6/dist/umd";
+
+async function encode(ff, label) {
+  await ff.exec(["-version"]);
+  await ff.exec(["-f","lavfi","-i","testsrc=duration=1:size=320x240:rate=10",
+                 "-c:v","libx264","-pix_fmt","yuv420p","/out.mp4"]);
+  const out = await ff.readFile("/out.mp4");
+  log(`${label}: encoded ${out.length} bytes`);
+}
 
 (async () => {
   const t0 = performance.now();
+  const { FFmpeg } = self.FFmpegWASM;
+
   try {
-    const { FFmpeg } = self.FFmpegWASM;
-    const ff = new FFmpeg();
-    ff.on("log", ({ message }) => { if (/ffmpeg version/i.test(message)) log(message.trim()); });
+    setStatus("fetching and inflating the gz core…");
 
-    setStatus("fetching gz core…");
-    // Bounded budget for the self-hosted core; fall back to the CDN if the
-    // origin is slow (this is what a congested mobile network looks like).
-    let res = null;
-    try {
-      const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), 12000);
-      res = await fetch("./ffmpeg/ffmpeg-core.wasm.gz", { cache: "force-cache", signal: ctrl.signal });
-      clearTimeout(timer);
-      if (!res.ok) res = null;
-    } catch { res = null; }
+    // The budget covers the whole transfer. A slow origin can return headers
+    // instantly and then dribble the body for minutes, which reads as a hang.
+    const selfHosted = (async () => {
+      const res = await fetch("./ffmpeg/ffmpeg-core.wasm.gz", { cache: "force-cache" });
+      if (!res.ok) throw new Error(`gz ${res.status} — run scripts/fetch-core.sh example/ffmpeg first`);
+      const transferred = Number(res.headers.get("content-length")) || 0;
+      const d0 = performance.now();
+      const buf = await new Response(res.body.pipeThrough(new DecompressionStream("gzip"))).arrayBuffer();
+      const head = new Uint8Array(buf.slice(0, 4));
+      if (!(head[0] === 0 && head[1] === 0x61 && head[2] === 0x73 && head[3] === 0x6d)) {
+        throw new Error("decompressed bytes are not a wasm module");
+      }
+      return { buf, transferred, gunzipMs: Math.round(performance.now() - d0) };
+    })();
 
-    if (!res) {
-      setStatus("self-hosted core too slow here — falling back to the CDN");
-      const { toBlobURL } = self.FFmpegUtil;
-      const base = "https://unpkg.com/@ffmpeg/core@0.12.6/dist/umd";
-      const ff2 = new FFmpeg();
-      await ff2.load({
-        coreURL: await toBlobURL(`${base}/ffmpeg-core.js`, "text/javascript"),
-        wasmURL: await toBlobURL(`${base}/ffmpeg-core.wasm`, "application/wasm"),
+    const timedOut = Symbol("timeout");
+    const core = await Promise.race([
+      selfHosted,
+      new Promise((resolve) => setTimeout(() => resolve(timedOut), BUDGET_MS)),
+    ]);
+
+    if (core === timedOut) {
+      setStatus("self-hosted origin is slow here — using the CDN fallback");
+      const ff = new FFmpeg();
+      await ff.load({
+        coreURL: await toBlobURL(`${CDN}/ffmpeg-core.js`, "text/javascript"),
+        wasmURL: await toBlobURL(`${CDN}/ffmpeg-core.wasm`, "application/wasm"),
       });
-      await ff2.exec(["-version"]);
-      await ff2.exec(["-f","lavfi","-i","testsrc=duration=1:size=320x240:rate=10","-c:v","libx264","-pix_fmt","yuv420p","/out.mp4"]);
-      const o = await ff2.readFile("/out.mp4");
-      log(`CDN fallback path: encoded ${o.length} bytes in ${Math.round((performance.now()-t0)/1000)} s`);
+      await encode(ff, "CDN fallback");
       setStatus("✓ works — CDN fallback (self-hosted origin was slow)", "good");
-      return;
+    } else {
+      log(`transferred ${(core.transferred / 1048576).toFixed(2)} MB, inflated to ` +
+          `${(core.buf.byteLength / 1048576).toFixed(2)} MB in ${core.gunzipMs} ms`);
+
+      setStatus("booting ffmpeg…");
+      const coreText = await (await fetch("./ffmpeg/ffmpeg-core.js")).text();
+      const ff = new FFmpeg();
+      const l0 = performance.now();
+      await ff.load({
+        coreURL: URL.createObjectURL(new Blob([coreText], { type: "text/javascript" })),
+        wasmURL: URL.createObjectURL(new Blob([core.buf], { type: "application/wasm" })),
+      });
+      log(`ffmpeg.load() ${Math.round(performance.now() - l0)} ms`);
+      await encode(ff, "self-hosted");
+      setStatus("✓ works — core came from this origin, no CDN", "good");
     }
-    const transferred = Number(res.headers.get("content-length")) || 0;
-
-    const d0 = performance.now();
-    const buf = await new Response(res.body.pipeThrough(new DecompressionStream("gzip"))).arrayBuffer();
-    const gunzipMs = Math.round(performance.now() - d0);
-
-    const head = new Uint8Array(buf.slice(0, 4));
-    if (!(head[0] === 0 && head[1] === 0x61 && head[2] === 0x73 && head[3] === 0x6d)) {
-      throw new Error("decompressed bytes are not a wasm module");
-    }
-    log(`transferred ${(transferred / 1048576).toFixed(2)} MB, inflated to ${(buf.byteLength / 1048576).toFixed(2)} MB in ${gunzipMs} ms`);
-
-    setStatus("booting ffmpeg…");
-    const coreText = await (await fetch("./ffmpeg/ffmpeg-core.js")).text();
-    const coreURL = URL.createObjectURL(new Blob([coreText], { type: "text/javascript" }));
-    const wasmURL = URL.createObjectURL(new Blob([buf], { type: "application/wasm" }));
-    const l0 = performance.now();
-    await ff.load({ coreURL, wasmURL });
-    log(`ffmpeg.load() ${Math.round(performance.now() - l0)} ms`);
-
-    setStatus("encoding a 1s test clip…");
-    await ff.exec(["-f","lavfi","-i","testsrc=duration=1:size=320x240:rate=10",
-                   "-c:v","libx264","-pix_fmt","yuv420p","/out.mp4"]);
-    const out = await ff.readFile("/out.mp4");
-    log(`encoded ${out.length} bytes in ${Math.round((performance.now() - t0) / 1000)} s total`);
-    setStatus("✓ works — core came from this origin, no CDN", "good");
+    log(`total ${Math.round((performance.now() - t0) / 1000)} s`);
   } catch (e) {
     log(String(e && (e.message || e)));
     setStatus("✗ " + (e && (e.message || e)), "bad");
