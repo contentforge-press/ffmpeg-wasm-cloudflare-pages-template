@@ -82,6 +82,22 @@ be same-origin with the page. Loading the runtime straight from unpkg *looks* fi
 `Failed to construct 'Worker': ... cannot be accessed from origin`. That is why `fetch-libs.sh` copies
 them locally instead of using a `<script src="https://unpkg.com/...">` tag.
 
+## Slow origins are a real failure mode
+
+A self-hosted core removes the CDN dependency, but it also puts 9.7MB on **your** origin's peering.
+On a congested mobile network that can crawl (measured here: a GitHub Pages copy of the same file took
+131s from one network, versus 154ms to inflate once it arrived). The loader therefore gives the
+self-hosted path a **12s budget** and falls back to a CDN if it is not done by then — the user gets a
+working tool either way:
+
+```ts
+const controller = new AbortController();
+const timer = setTimeout(() => controller.abort(), 12_000);
+const res = await fetch(url, { cache: "force-cache", signal: controller.signal });
+```
+
+Tune the number to your audience; do not remove it.
+
 ## Caveats you should know before shipping this
 
 - **Single-thread only.** This template uses the UMD single-thread core, so no `SharedArrayBuffer`
@@ -106,6 +122,12 @@ curl -s https://your.site/ffmpeg/ffmpeg-core.wasm.gz | md5sum   # compare with y
 
 Then load the page in a browser and confirm the network panel shows **one** request to
 `ffmpeg-core.wasm.gz` and no request to unpkg/jsDelivr.
+
+## Live demo
+
+<https://contentforge-press.github.io/ffmpeg-wasm-cloudflare-pages-template/> — the same page as
+`example/`, served by GitHub Pages. It tries the self-hosted gz first and drops to the CDN fallback if
+that origin is slow, which is exactly the behaviour the loader is built for.
 
 ## Live production example
 

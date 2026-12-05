@@ -14,6 +14,13 @@ import { toBlobURL } from "@ffmpeg/util";
 const CORE_VERSION = "0.12.6";
 const SELF_HOSTED_CORE = "/ffmpeg";
 
+/**
+ * A self-hosted core is the right default, but a slow origin must not become a
+ * broken product: on a congested mobile network the 9.7MB transfer can crawl.
+ * Give it a bounded budget, then fall back to a CDN that has better peering.
+ */
+const SELF_HOSTED_TIMEOUT_MS = 12_000;
+
 const CDN_FALLBACKS = [
   `https://unpkg.com/@ffmpeg/core@${CORE_VERSION}/dist/umd`,
   `https://cdn.jsdelivr.net/npm/@ffmpeg/core@${CORE_VERSION}/dist/umd`,
@@ -32,8 +39,15 @@ export function isReady(): boolean {
 }
 
 /** Inflate the gzipped core and sanity-check it before handing it to ffmpeg. */
-async function inflateCoreGz(url: string): Promise<Blob> {
-  const res = await fetch(url, { cache: "force-cache" });
+async function inflateCoreGz(url: string, timeoutMs = SELF_HOSTED_TIMEOUT_MS): Promise<Blob> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let res: Response;
+  try {
+    res = await fetch(url, { cache: "force-cache", signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
   if (!res.ok || !res.body) throw new Error(`core gz ${res.status}`);
 
   const DS = (globalThis as unknown as { DecompressionStream?: typeof DecompressionStream })

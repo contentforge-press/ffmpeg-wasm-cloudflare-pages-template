@@ -32,8 +32,33 @@ const setStatus = (s, cls) => {
     ff.on("log", ({ message }) => { if (/ffmpeg version/i.test(message)) log(message.trim()); });
 
     setStatus("fetching gz core…");
-    const res = await fetch("./ffmpeg/ffmpeg-core.wasm.gz", { cache: "force-cache" });
-    if (!res.ok) throw new Error("gz " + res.status + " — run scripts/fetch-core.sh example/ffmpeg first");
+    // Bounded budget for the self-hosted core; fall back to the CDN if the
+    // origin is slow (this is what a congested mobile network looks like).
+    let res = null;
+    try {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 12000);
+      res = await fetch("./ffmpeg/ffmpeg-core.wasm.gz", { cache: "force-cache", signal: ctrl.signal });
+      clearTimeout(timer);
+      if (!res.ok) res = null;
+    } catch { res = null; }
+
+    if (!res) {
+      setStatus("self-hosted core too slow here — falling back to the CDN");
+      const { toBlobURL } = self.FFmpegUtil;
+      const base = "https://unpkg.com/@ffmpeg/core@0.12.6/dist/umd";
+      const ff2 = new FFmpeg();
+      await ff2.load({
+        coreURL: await toBlobURL(`${base}/ffmpeg-core.js`, "text/javascript"),
+        wasmURL: await toBlobURL(`${base}/ffmpeg-core.wasm`, "application/wasm"),
+      });
+      await ff2.exec(["-version"]);
+      await ff2.exec(["-f","lavfi","-i","testsrc=duration=1:size=320x240:rate=10","-c:v","libx264","-pix_fmt","yuv420p","/out.mp4"]);
+      const o = await ff2.readFile("/out.mp4");
+      log(`CDN fallback path: encoded ${o.length} bytes in ${Math.round((performance.now()-t0)/1000)} s`);
+      setStatus("✓ works — CDN fallback (self-hosted origin was slow)", "good");
+      return;
+    }
     const transferred = Number(res.headers.get("content-length")) || 0;
 
     const d0 = performance.now();
